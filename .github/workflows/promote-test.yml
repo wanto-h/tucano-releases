@@ -1,0 +1,148 @@
+# Makes a test version stable, from the "Run workflow" button of this page (Tucano's TEST window
+# opens it: Make stable). It publishes the very same files of test-v<version> (Linux) and
+# windows-test-v<version> (Windows) as v<version> (Latest) and windows-v<version>, and moves the
+# windows-latest channel, so every installed Tucano updates to it.
+#
+# Only people who can write to this repository can run it. It uses GitHub's own token for this
+# run: no secret is kept anywhere. The source is desktop/releases-repo/ in the code repository.
+name: Make a test version stable
+run-name: ${{ inputs.only_check && 'Check' || 'Make stable' }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to make stable for everyone (e.g. 0.4.42)'
+        required: true
+        type: string
+      only_check:
+        description: 'Only check the files, publish nothing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_VERSION: ${{ inputs.version }}
+      ONLY_CHECK: ${{ inputs.only_check }}
+    steps:
+      - name: Check the version and its files
+        id: check
+        run: |
+          set -euo pipefail
+          V="$(tr -d '[:space:]' <<< "$INPUT_VERSION")"
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Not a version: use only the number, like 0.4.42."
+          # Published release with this tag: 'yes', else 'no'
+          published() {
+            local draft
+            draft="$(gh release view "$1" --json isDraft -q .isDraft 2>/dev/null || true)"
+            if [ "$draft" = false ]; then echo yes; else echo no; fi
+          }
+          newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+
+          LATEST="$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name)"; LATEST="${LATEST#v}"
+          mkdir -p linux windows channel
+          gh release download windows-latest -p latest.yml -D channel
+          CHANNEL="$(sed -n 's/^version: //p' channel/latest.yml | tr -d '\r')"
+          echo "Stable now: Linux $LATEST, Windows $CHANNEL. Asked for: $V."
+
+          LINUX=no; WINDOWS=no
+          if [ "$(published "test-v$V")" = yes ] && newer "$V" "$LATEST"; then LINUX=yes; fi
+          if [ "$(published "windows-test-v$V")" = yes ] && newer "$V" "$CHANNEL"; then WINDOWS=yes; fi
+          [ "$LINUX$WINDOWS" != nono ] || fail "Nothing to do: $V is not a test version newer than the stable one."
+
+          if [ "$LINUX" = yes ]; then
+            gh release download "test-v$V" -D linux -p "Tucano-$V-x86_64.AppImage" -p latest-linux.yml -p SHA256SUMS
+            (cd linux && grep -F "Tucano-$V-x86_64.AppImage" SHA256SUMS | sha256sum -c -) || fail "The AppImage does not match its SHA256SUMS."
+            grep -qF "version: $V" linux/latest-linux.yml || fail "latest-linux.yml is not for $V."
+          fi
+          if [ "$WINDOWS" = yes ]; then
+            SETUP="Tucano-Setup-$V.exe"
+            gh release download "windows-test-v$V" -D windows -p "$SETUP" -p "$SETUP.blockmap" -p latest.yml -p SHA256SUMS-windows.txt
+            (cd windows && grep -F "$SETUP" SHA256SUMS-windows.txt | tr -d '\r' | sha256sum -c -) || fail "The installer does not match its SHA256SUMS-windows.txt."
+            grep -qF "version: $V" windows/latest.yml || fail "latest.yml is not for $V."
+            # The channel's own copy points at the installer in this version's release
+            URL="https://github.com/$GH_REPO/releases/download/windows-v$V/$SETUP"
+            sed -E "s#^([[:space:]]*- url: |path: )${SETUP//./\\.}(\r?)\$#\1$URL\2#" windows/latest.yml > channel/latest.yml
+            [ "$(grep -cF "$URL" channel/latest.yml)" = 2 ] || fail "Could not point latest.yml at the installer."
+          fi
+
+          # What changed since the stable version: the notes of every test version up to this one
+          notes() { # tag prefix, stable version
+            gh release list --limit 200 --json tagName,isDraft -q '.[] | select(.isDraft | not) | .tagName' |
+              sed -n "s/^$1\([0-9.]*\)\$/\1/p" | sort -rV | while read -r T; do
+                if newer "$T" "$2" && ! newer "$T" "$V"; then
+                  gh release view "$1$T" --json body -q .body | tr -d '\r' |
+                    sed -e '/Test version: installed only/,$d' -e '/^Everything in test /d' -e '/^## /s/ (test version)//'
+                fi
+              done | cat -s
+          }
+          if [ "$LINUX" = yes ]; then
+            { notes test-v "$LATEST"
+              printf '\n### Install\n\nDownload `Tucano-%s-x86_64.AppImage`, make it executable (`chmod +x Tucano-%s-x86_64.AppImage`) and run it. Installed copies update themselves.\n\nWindows: see the `windows-v…` releases.\n' "$V" "$V"
+            } > linux-notes.md
+          fi
+          if [ "$WINDOWS" = yes ]; then
+            { notes windows-test-v "$CHANNEL"
+              printf '\nDownload **Tucano-Setup-%s.exe** and run it. Tucano installs for your user only, then updates itself.\n\nWindows 10 or 11, 64-bit. Linux: see the release marked Latest.\n' "$V"
+            } > windows-notes.md
+          fi
+          { echo "version=$V"; echo "linux=$LINUX"; echo "windows=$WINDOWS"; } >> "$GITHUB_OUTPUT"
+          {
+            if [ "$ONLY_CHECK" = true ]; then echo "# Checked $V: nothing was published"; else echo "# Making $V stable"; fi
+            echo "Linux: $LATEST → $([ "$LINUX" = yes ] && echo "$V" || echo 'no change'). Windows: $CHANNEL → $([ "$WINDOWS" = yes ] && echo "$V" || echo 'no change')."
+            echo; cat linux-notes.md 2>/dev/null || cat windows-notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish for Windows
+        if: ${{ !inputs.only_check && steps.check.outputs.windows == 'yes' }}
+        env:
+          V: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          SETUP="Tucano-Setup-$V.exe"
+          DRAFT="$(gh release view "windows-v$V" --json isDraft -q .isDraft 2>/dev/null || true)"
+          # Left half made by a run that failed
+          if [ "$DRAFT" = true ]; then gh release delete "windows-v$V" --yes; fi
+          if [ "$DRAFT" != false ]; then
+            # A draft until every file is in it
+            gh release create "windows-v$V" --draft --title "Tucano $V for Windows" --notes-file windows-notes.md \
+              "windows/$SETUP" "windows/$SETUP.blockmap" windows/latest.yml windows/SHA256SUMS-windows.txt
+            gh release edit "windows-v$V" --draft=false --latest=false
+          fi
+          # Installed apps read this one: only now that the installer it points at is there
+          curl -sfIL -o /dev/null --retry 8 --retry-delay 5 --retry-all-errors "https://github.com/$GH_REPO/releases/download/windows-v$V/$SETUP"
+          gh release upload windows-latest channel/latest.yml --clobber
+          cp "windows/$SETUP" Tucano-Setup.exe
+          gh release upload windows-latest Tucano-Setup.exe --clobber
+          gh release view windows-latest --json body -q .body | sed -E "s/\(now \*\*[^*]*\*\*\)/(now **windows-v$V**)/" > channel-notes.md
+          gh release edit windows-latest --notes-file channel-notes.md --latest=false
+
+      - name: Publish for Linux
+        if: ${{ !inputs.only_check && steps.check.outputs.linux == 'yes' }}
+        env:
+          V: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          DRAFT="$(gh release view "v$V" --json isDraft -q .isDraft 2>/dev/null || true)"
+          if [ "$DRAFT" = false ]; then echo "::error::v$V is already published but isn't the Latest one."; exit 1; fi
+          # Left half made by a run that failed
+          if [ "$DRAFT" = true ]; then gh release delete "v$V" --yes; fi
+          gh release create "v$V" --draft --title "Tucano $V" --notes-file linux-notes.md \
+            "linux/Tucano-$V-x86_64.AppImage" linux/latest-linux.yml linux/SHA256SUMS
+          gh release edit "v$V" --draft=false --latest
